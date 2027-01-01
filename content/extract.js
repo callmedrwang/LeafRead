@@ -16,11 +16,15 @@
     "footer",
     "nav",
     "aside",
-    "form",
+    "form[role='search']",
+    ".search-form",
+    ".login-form",
     "button",
     "input",
     "select",
     "textarea",
+    "[data-leaf-translation]",
+    "[data-leaf-ui]",
     "[role='navigation']",
     "[role='banner']",
     "[role='contentinfo']",
@@ -123,12 +127,21 @@
       // 某些选择器异常时不中断
     }
 
-    // 优先收集语义段落，保留换行结构，方便 DeepSeek 识别脉络与截取 anchor
+    // 优先收集语义段落并剔除父子嵌套重复；若页面以 div/section 承载主体正文导致采集不全，则自动回退到全量文本
     const blocks = [];
-    const blockEls = clone.querySelectorAll("h1, h2, h3, h4, p, li, blockquote, pre, tr");
-    if (blockEls.length >= 3) {
-      blockEls.forEach((el) => {
-        if (el.closest("pre") && el.tagName !== "PRE") return;
+    const rawBlocks = Array.from(clone.querySelectorAll("h1, h2, h3, h4, p, li, blockquote, pre, tr"));
+    const blockSet = new Set(rawBlocks);
+    const topBlocks = rawBlocks.filter((el) => {
+      let parent = el.parentElement;
+      while (parent && parent !== clone) {
+        if (blockSet.has(parent)) return false;
+        parent = parent.parentElement;
+      }
+      return true;
+    });
+
+    if (topBlocks.length >= 3) {
+      topBlocks.forEach((el) => {
         const txt = cleanText(el.innerText || el.textContent);
         if (!txt) return;
         if (el.tagName === "LI") {
@@ -139,9 +152,10 @@
       });
     }
 
+    const fallback = cleanText(clone.innerText || clone.textContent);
     const joined = cleanText(blocks.join("\n\n"));
-    if (joined.length >= 80) return joined;
-    return cleanText(clone.innerText || clone.textContent);
+    if (joined.length >= 80 && joined.length >= fallback.length * 0.55) return joined;
+    return fallback;
   }
 
   function scoreElement(el) {
@@ -260,23 +274,35 @@
   function highlightElement(el) {
     if (!el) return;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
-    const prevTransition = el.style.transition;
-    const prevBg = el.style.backgroundColor;
-    const prevOutline = el.style.outline;
-    const prevRadius = el.style.borderRadius;
+    if (el.__leafHlTimer) {
+      clearTimeout(el.__leafHlTimer);
+    }
+    if (!el.__leafOrigStyle) {
+      el.__leafOrigStyle = {
+        transition: el.style.transition,
+        bg: el.style.backgroundColor,
+        outline: el.style.outline,
+        radius: el.style.borderRadius
+      };
+    }
 
     el.style.transition = "background-color 0.35s ease, outline-color 0.35s ease";
     el.style.backgroundColor = "rgba(255, 224, 102, 0.42)";
     el.style.outline = "2px solid rgba(217, 155, 0, 0.55)";
     el.style.borderRadius = "4px";
 
-    setTimeout(() => {
-      el.style.backgroundColor = prevBg;
-      el.style.outline = prevOutline;
-      el.style.borderRadius = prevRadius;
-      setTimeout(() => {
-        el.style.transition = prevTransition;
-      }, 400);
+    el.__leafHlTimer = setTimeout(() => {
+      const orig = el.__leafOrigStyle;
+      if (orig) {
+        el.style.backgroundColor = orig.bg;
+        el.style.outline = orig.outline;
+        el.style.borderRadius = orig.radius;
+        setTimeout(() => {
+          el.style.transition = orig.transition;
+          el.__leafOrigStyle = null;
+        }, 400);
+      }
+      el.__leafHlTimer = null;
     }, 2600);
   }
 

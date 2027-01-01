@@ -1,5 +1,18 @@
-// 页读 · Leaf Read v1.2 - 设置页逻辑（全中文提示）
+// 页读 · Leaf Read v1.3 - 设置页逻辑（含服务商预设、密钥显隐与清空二次确认）
 const $ = (id) => document.getElementById(id);
+
+const PRESETS = {
+  deepseek: { apiBase: "https://api.deepseek.com", model: "deepseek-chat" },
+  openai: { apiBase: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  qwen: { apiBase: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  local: { apiBase: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" }
+};
+
+function syncPresetSelect() {
+  const base = $("apiBase").value.trim().replace(/\/+$/, "");
+  const match = Object.entries(PRESETS).find(([, v]) => v.apiBase === base);
+  $("apiPreset").value = match ? match[0] : "custom";
+}
 
 function showMsg(text, kind = "") {
   const el = $("saveMsg");
@@ -39,6 +52,7 @@ async function loadAll() {
     $("jsonMode").checked = settings.jsonMode !== false;
     $("maxChars").value = settings.maxChars || 24000;
     $("cacheMaxEntries").value = settings.cacheMaxEntries || 120;
+    syncPresetSelect();
   } catch (err) {
     showMsg(`读取设置失败：${err.message}`, "err");
   }
@@ -75,7 +89,34 @@ $("testBtn").addEventListener("click", async () => {
   }
 });
 
+$("apiPreset").addEventListener("change", () => {
+  const preset = PRESETS[$("apiPreset").value];
+  if (!preset) return;
+  const prevOrigin = (() => {
+    try {
+      return new URL($("apiBase").value.trim()).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const nextOrigin = new URL(preset.apiBase).origin;
+  if (prevOrigin && prevOrigin !== nextOrigin) {
+    $("apiKey").value = "";
+  }
+  $("apiBase").value = preset.apiBase;
+  $("model").value = preset.model;
+});
+
+$("apiBase").addEventListener("input", syncPresetSelect);
+
+$("toggleKeyBtn").addEventListener("click", () => {
+  const hidden = $("apiKey").type === "password";
+  $("apiKey").type = hidden ? "text" : "password";
+  $("toggleKeyBtn").textContent = hidden ? "隐藏" : "显示";
+});
+
 $("clearCacheBtn").addEventListener("click", async () => {
+  if (!confirm("确定清空全部本地已读缓存与历史笔记吗？此操作无法撤销。")) return;
   try {
     await sendBg({ type: "CLEAR_CACHE" });
     await refreshCacheStats();

@@ -161,8 +161,35 @@ export function getModeConfig(modeId) {
   return MODE_CONFIGS[modeId] || MODE_CONFIGS.auto;
 }
 
+export function stripTrailingReferences(text) {
+  const clean = String(rawOrText(text));
+  if (clean.length < 4000) return { text: clean, stripped: false };
+  const searchFrom = Math.floor(clean.length * 0.58);
+  const tailSlice = clean.slice(searchFrom);
+  const headingRe = /(?:^|\n)\s*(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:References|Bibliography|Works Cited|参考文献|参考资料)\s*(?:\n|$)/i;
+  const match = headingRe.exec(tailSlice);
+  if (!match) return { text: clean, stripped: false };
+  const cutIndex = searchFrom + match.index;
+  const afterHeading = clean.slice(cutIndex);
+  // 确认后续确实像文献列表（含年份、方括号编号或 DOI/http 密集条目）
+  const citationMarkers = (afterHeading.match(/(?:\[\d+\]|doi\.org|arxiv|et al\.|\(\d{4}\)|https?:\/\/)/gi) || []).length;
+  if (citationMarkers < 4) return { text: clean, stripped: false };
+  return {
+    text: `${clean.slice(0, cutIndex).trim()}\n\n[...末尾参考文献列表已自动略去...]`,
+    stripped: true
+  };
+}
+
+function rawOrText(v) {
+  return String(v || "").trim();
+}
+
 export function sampleLongText(rawText, maxChars) {
-  const clean = String(rawText || "").trim();
+  const rawClean = rawOrText(rawText);
+  if (rawClean.length <= maxChars) {
+    return { text: rawClean, truncated: false, omittedChars: 0 };
+  }
+  const { text: clean } = stripTrailingReferences(rawClean);
   if (clean.length <= maxChars) {
     return { text: clean, truncated: false, omittedChars: 0 };
   }
@@ -172,6 +199,19 @@ export function sampleLongText(rawText, maxChars) {
   const omitted = Math.max(0, clean.length - headLen - tailLen);
   const text = `${clean.slice(0, headLen)}\n\n[...中间省略约 ${omitted} 字...]\n\n${clean.slice(clean.length - tailLen)}`;
   return { text, truncated: true, omittedChars: omitted };
+}
+
+export function isLocalApiBase(rawBase) {
+  try {
+    const url = new URL((rawBase || "").trim());
+    return url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function isReasoningModel(model) {
+  return /(?:reasoner|deepseek-r1|\br1\b|qwq|^o[134](?:-|$))/i.test(String(model || "").trim());
 }
 
 export function validateApiBase(rawBase) {
@@ -363,8 +403,9 @@ async function readErrorBody(resp) {
   }
 }
 
-// 统一消费 SSE 流或普通 JSON 响应
-async function readChatCompletion(resp, onDelta) {
+// 统一消费 SSE 流或普通 JSON 响应（支持流式空闲超时重置与推理模型思考字数统计）
+export async function readChatCompletion(resp, onDelta, options = {}) {
+  const { resetTimer } = options;
   const ctype = (resp.headers.get("content-type") || "").toLowerCase();
   if (!ctype.includes("text/event-stream") || !resp.body) {
     let json;
@@ -373,7 +414,9 @@ async function readChatCompletion(resp, onDelta) {
     } catch {
       throw new Error("接口返回的不是合法 JSON 数据，请检查 API 地址是否正确（勿填成网页地址）");
     }
-    const content = json?.choices?.[0]?.message?.content || "";
+    const msg = json?.choices?.[0]?.message || {};
+    const content = msg.content || "";
+    const reasoning = msg.reasoning_content || "";
     const finishReason = json?.choices?.[0]?.finish_reason || "";
     const usage = json?.usage
       ? {
@@ -383,7 +426,7 @@ async function readChatCompletion(resp, onDelta) {
         }
       : null;
     if (content && typeof onDelta === "function") {
-      onDelta(content, content.length);
+      onDelta(content, content.length, { reasoningChars: reasoning.length });
     }
     return { content, finishReason, usage };
   }
@@ -392,48 +435,112 @@ async function readChatCompletion(resp, onDelta) {
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let fullContent = "";
+  let reasoningChars = 0;
   let finishReason = "";
   let usage = null;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("data:")) return false;
+    const dataStr = line.slice(5).trim();
+    if (dataStr === "[DONE]") return true;
+    let chunk;
+    try {
+      chunk = JSON.parse(dataStr);
+    } catch {
+      return false;
+    }
+    if (chunk?.usage) {
+      usage = {
+        prompt_tokens: chunk.usage.prompt_tokens ?? null,
+        completion_tokens: chunk.usage.completion_tokens ?? null,
+        total_tokens: chunk.usage.total_tokens ?? null
+      };
+    }
+    const choice = chunk?.choices?.[0];
+    if (!choice) return false;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const rDelta = choice.delta?.reasoning_content;
+    if (typeof rDelta === "string" && rDelta.length) {
+      reasoningChars += rDelta.length;
+      if (typeof onDelta === "function" && !fullContent.length) {
+        onDelta("", 0, { reasoningDelta: rDelta, reasoningChars });
+      }
+    }
+    const delta = choice.delta?.content;
+    if (typeof delta === "string" && delta.length) {
+      fullContent += delta;
+      if (typeof onDelta === "function") {
+        onDelta(delta, fullContent.length, { reasoningChars });
+      }
+    }
+    return false;
+  };
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || !line.startsWith("data:")) continue;
-      const dataStr = line.slice(5).trim();
-      if (dataStr === "[DONE]") continue;
-      let chunk;
-      try {
-        chunk = JSON.parse(dataStr);
-      } catch {
-        continue;
-      }
-      if (chunk?.usage) {
-        usage = {
-          prompt_tokens: chunk.usage.prompt_tokens ?? null,
-          completion_tokens: chunk.usage.completion_tokens ?? null,
-          total_tokens: chunk.usage.total_tokens ?? null
-        };
-      }
-      const choice = chunk?.choices?.[0];
-      if (!choice) continue;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
-      const delta = choice.delta?.content;
-      if (typeof delta === "string" && delta.length) {
-        fullContent += delta;
-        if (typeof onDelta === "function") {
-          onDelta(delta, fullContent.length);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (typeof resetTimer === "function") resetTimer();
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        if (processLine(rawLine)) {
+          return { content: fullContent, finishReason, usage };
         }
       }
     }
+    buffer += decoder.decode();
+    if (buffer) processLine(buffer);
+    return { content: fullContent, finishReason, usage };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function createWatchdog(timeoutMs, idleMs, externalSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+
+  const arm = (ms) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, ms);
+  };
+
+  const onExternalAbort = () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
+
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else if (externalSignal) {
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
-  return { content: fullContent, finishReason, usage };
+  arm(timeoutMs);
+
+  return {
+    signal: controller.signal,
+    resetIdle: () => arm(idleMs),
+    isUserAborted: () => Boolean(externalSignal?.aborted) && !timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
+  };
 }
 
 export async function callAnalyzeApi({
@@ -445,14 +552,18 @@ export async function callAnalyzeApi({
   omittedChars,
   mode,
   settings,
-  onDelta
+  onDelta,
+  signal
 }) {
+  const apiBase = settings?.apiBase || DEFAULT_SETTINGS.apiBase;
   const apiKey = (settings?.apiKey || "").trim();
-  if (!apiKey) {
+  const isLocal = isLocalApiBase(apiBase);
+  if (!apiKey && !isLocal) {
     throw new Error("还没填写 API Key，请先点右上角「设置」填入 DeepSeek 密钥");
   }
-  const endpoint = buildChatEndpoint(settings?.apiBase || DEFAULT_SETTINGS.apiBase);
+  const endpoint = buildChatEndpoint(apiBase);
   const model = (settings?.model || DEFAULT_SETTINGS.model).trim();
+  const reasoning = isReasoningModel(model);
   const modeCfg = getModeConfig(mode);
   const temperature = Number.isFinite(Number(settings?.temperature))
     ? Math.max(0, Math.min(1.5, Number(settings.temperature)))
@@ -460,6 +571,7 @@ export async function callAnalyzeApi({
   const timeoutMs = Number.isFinite(Number(settings?.timeoutMs))
     ? Math.max(10000, Number(settings.timeoutMs))
     : DEFAULT_SETTINGS.timeoutMs;
+  const idleMs = Math.max(20000, Math.min(timeoutMs, 35000));
   const useStream = settings?.streamMode !== false && typeof onDelta === "function";
 
   const userLines = [
@@ -478,40 +590,59 @@ export async function callAnalyzeApi({
       { role: "system", content: modeCfg.systemPrompt },
       { role: "user", content: userLines.join("\n") }
     ],
-    temperature,
     stream: useStream
   };
 
-  if (settings?.jsonMode !== false) {
-    payload.response_format = { type: "json_object" };
+  if (!reasoning) {
+    payload.temperature = temperature;
+    if (settings?.jsonMode !== false) {
+      payload.response_format = { type: "json_object" };
+    }
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  let resp;
+  const watchdog = createWatchdog(timeoutMs, idleMs, signal);
+
+  let content = "";
+  let finishReason = "";
+  let usage = null;
   try {
-    resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal
-    });
-  } catch (err) {
-    clearTimeout(timer);
-    throw new Error(formatNetworkError(err, timeoutMs, apiKey));
-  }
-  clearTimeout(timer);
+    let resp;
+    try {
+      resp = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: watchdog.signal
+      });
+    } catch (err) {
+      if (watchdog.isUserAborted()) throw new Error("已停止生成");
+      throw new Error(formatNetworkError(err, timeoutMs, apiKey));
+    }
 
-  if (!resp.ok) {
-    const errText = await readErrorBody(resp);
-    throw new Error(formatHttpError(resp.status, errText, apiKey));
+    if (!resp.ok) {
+      const errText = await readErrorBody(resp);
+      throw new Error(formatHttpError(resp.status, errText, apiKey));
+    }
+
+    watchdog.resetIdle();
+    try {
+      ({ content, finishReason, usage } = await readChatCompletion(resp, onDelta, {
+        resetTimer: watchdog.resetIdle
+      }));
+    } catch (err) {
+      if (watchdog.isUserAborted()) throw new Error("已停止生成");
+      if (err?.name === "AbortError") {
+        throw new Error(formatNetworkError(err, idleMs, apiKey));
+      }
+      throw err;
+    }
+  } finally {
+    watchdog.cleanup();
   }
 
-  const { content, finishReason, usage } = await readChatCompletion(resp, onDelta);
   if (!content && finishReason === "content_filter") {
     throw new Error("该内容触发了接口的内容安全过滤，无法生成分析");
   }
@@ -546,17 +677,22 @@ export async function callFollowUpApi({
   history,
   question,
   settings,
-  onDelta
+  onDelta,
+  signal
 }) {
+  const apiBase = settings?.apiBase || DEFAULT_SETTINGS.apiBase;
   const apiKey = (settings?.apiKey || "").trim();
-  if (!apiKey) {
+  const isLocal = isLocalApiBase(apiBase);
+  if (!apiKey && !isLocal) {
     throw new Error("还没填写 API Key，请先到设置页填入密钥");
   }
-  const endpoint = buildChatEndpoint(settings?.apiBase || DEFAULT_SETTINGS.apiBase);
+  const endpoint = buildChatEndpoint(apiBase);
   const model = (settings?.model || DEFAULT_SETTINGS.model).trim();
+  const reasoning = isReasoningModel(model);
   const timeoutMs = Number.isFinite(Number(settings?.timeoutMs))
     ? Math.max(10000, Number(settings.timeoutMs))
     : DEFAULT_SETTINGS.timeoutMs;
+  const idleMs = Math.max(20000, Math.min(timeoutMs, 35000));
   const useStream = settings?.streamMode !== false && typeof onDelta === "function";
 
   const contextParts = [
@@ -583,37 +719,57 @@ export async function callFollowUpApi({
   }
   messages.push({ role: "user", content: String(question || "").trim() });
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  let resp;
+  const bodyPayload = {
+    model,
+    messages,
+    stream: useStream
+  };
+  if (!reasoning) {
+    bodyPayload.temperature = 0.35;
+  }
+
+  const watchdog = createWatchdog(timeoutMs, idleMs, signal);
+
+  let content = "";
+  let usage = null;
   try {
-    resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature: 0.35,
-        stream: useStream
-      }),
-      signal: controller.signal
-    });
-  } catch (err) {
-    clearTimeout(timer);
-    throw new Error(formatNetworkError(err, timeoutMs, apiKey));
-  }
-  clearTimeout(timer);
+    let resp;
+    try {
+      resp = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(bodyPayload),
+        signal: watchdog.signal
+      });
+    } catch (err) {
+      if (watchdog.isUserAborted()) throw new Error("已停止生成");
+      throw new Error(formatNetworkError(err, timeoutMs, apiKey));
+    }
 
-  if (!resp.ok) {
-    const errText = await readErrorBody(resp);
-    throw new Error(formatHttpError(resp.status, errText, apiKey));
+    if (!resp.ok) {
+      const errText = await readErrorBody(resp);
+      throw new Error(formatHttpError(resp.status, errText, apiKey));
+    }
+
+    watchdog.resetIdle();
+    try {
+      ({ content, usage } = await readChatCompletion(resp, onDelta, {
+        resetTimer: watchdog.resetIdle
+      }));
+    } catch (err) {
+      if (watchdog.isUserAborted()) throw new Error("已停止生成");
+      if (err?.name === "AbortError") {
+        throw new Error(formatNetworkError(err, idleMs, apiKey));
+      }
+      throw err;
+    }
+  } finally {
+    watchdog.cleanup();
   }
 
-  const { content, usage } = await readChatCompletion(resp, onDelta);
   const answer = (content || "").trim();
   if (!answer) {
     throw new Error("模型没有返回有效回答，请换个问法重试");
@@ -623,30 +779,34 @@ export async function callFollowUpApi({
 }
 
 export async function testApiConnection(settings) {
+  const apiBase = settings?.apiBase || DEFAULT_SETTINGS.apiBase;
   const apiKey = (settings?.apiKey || "").trim();
-  if (!apiKey) {
+  if (!apiKey && !isLocalApiBase(apiBase)) {
     throw new Error("请先填写 API Key");
   }
-  const endpoint = buildChatEndpoint(settings?.apiBase || DEFAULT_SETTINGS.apiBase);
+  const endpoint = buildChatEndpoint(apiBase);
   const model = (settings?.model || DEFAULT_SETTINGS.model).trim();
+  const reasoning = isReasoningModel(model);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
+
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const payload = {
+    model,
+    messages: [{ role: "user", content: "回复“收到”两个字即可" }],
+    max_tokens: reasoning ? 64 : 8
+  };
+  if (!reasoning) payload.temperature = 0;
 
   let resp;
   try {
     resp = await fetch(endpoint, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: "回复“收到”两个字即可" }],
-        max_tokens: 8,
-        temperature: 0
-      }),
+      headers,
+      body: JSON.stringify(payload),
       signal: controller.signal
     });
   } catch (err) {

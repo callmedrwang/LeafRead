@@ -217,6 +217,37 @@ export async function listCachedAnalyses(limit = 120) {
   }
 }
 
+export async function updateCachedFollowUps(key, followUps) {
+  if (!key) return false;
+  try {
+    const db = await openDb();
+    return await new Promise((resolve) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        const record = req.result;
+        if (!record) {
+          resolve(false);
+          return;
+        }
+        record.followUps = Array.isArray(followUps)
+          ? followUps
+              .filter((h) => (h?.role === "user" || h?.role === "assistant") && h?.content)
+              .slice(-24)
+              .map((h) => ({ role: h.role, content: String(h.content).slice(0, 4000) }))
+          : [];
+        record.lastAccessed = Date.now();
+        store.put(record);
+      };
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteCachedAnalysis(key) {
   try {
     const db = await openDb();
