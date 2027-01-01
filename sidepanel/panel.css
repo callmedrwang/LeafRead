@@ -472,6 +472,17 @@ body {
   font-size: 13px;
 }
 
+#statusText {
+  flex: 1;
+  min-width: 0;
+}
+
+.status-cancel {
+  color: var(--err-text);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
 .spinner {
   width: 14px;
   height: 14px;

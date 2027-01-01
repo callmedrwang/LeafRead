@@ -63,7 +63,28 @@ let currentTabCacheHit = null;
 let dismissedCacheKey = null;
 let streamPort = null;
 let streamSeq = 0;
+let activeCancelFn = null;
 let toastTimer = null;
+
+function normalizeUrlForMatch(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    const dropPrefixes = ["utm_", "spm", "fbclid", "gclid", "vd_source", "from", "share_", "ref"];
+    const toDelete = [];
+    for (const [k] of u.searchParams.entries()) {
+      const lower = k.toLowerCase();
+      if (dropPrefixes.some((p) => lower === p || lower.startsWith(p))) {
+        toDelete.push(k);
+      }
+    }
+    toDelete.forEach((k) => u.searchParams.delete(k));
+    return u.toString();
+  } catch {
+    return String(rawUrl).trim();
+  }
+}
 
 function showToast(msg) {
   const el = $("toast");
@@ -202,12 +223,15 @@ function setBusy(busy, message = "") {
   });
   const statusBox = $("statusBox");
   const spinner = $("statusSpinner");
+  const cancelBtn = $("cancelStreamBtn");
   if (message) {
     $("statusText").textContent = message;
     spinner.hidden = !busy;
+    if (cancelBtn) cancelBtn.hidden = !busy;
     statusBox.hidden = false;
   } else {
     spinner.hidden = true;
+    if (cancelBtn) cancelBtn.hidden = true;
     statusBox.hidden = true;
   }
 }
@@ -249,7 +273,7 @@ function getStreamPort() {
   return streamPort;
 }
 
-function runStreamRequest(message, { onProgress, onDelta } = {}) {
+function runStreamRequest(message, { onProgress, onDelta, onReasoning } = {}) {
   return new Promise((resolve, reject) => {
     let port;
     try {
@@ -261,6 +285,7 @@ function runStreamRequest(message, { onProgress, onDelta } = {}) {
     const reqId = `req_${++streamSeq}_${Date.now()}`;
 
     const cleanup = () => {
+      activeCancelFn = null;
       port.onMessage.removeListener(onMsg);
       port.onDisconnect.removeListener(onDisc);
     };
@@ -268,7 +293,9 @@ function runStreamRequest(message, { onProgress, onDelta } = {}) {
     const onMsg = (msg) => {
       if (msg?.reqId !== reqId) return;
       if (msg.type === "STREAM_PROGRESS") {
-        onProgress?.(msg.totalChars || 0);
+        onProgress?.(msg.totalChars || 0, msg.reasoningChars || 0);
+      } else if (msg.type === "STREAM_REASONING") {
+        onReasoning?.(msg.reasoningChars || 0);
       } else if (msg.type === "STREAM_DELTA") {
         onDelta?.(msg.delta || "", msg.totalChars || 0);
       } else if (msg.type === "STREAM_DONE") {
@@ -283,6 +310,16 @@ function runStreamRequest(message, { onProgress, onDelta } = {}) {
     const onDisc = () => {
       cleanup();
       reject(new Error("后台流式连接已断开，请重试"));
+    };
+
+    activeCancelFn = () => {
+      try {
+        port.postMessage({ type: "CANCEL_STREAM", reqId });
+      } catch {
+        // ignore
+      }
+      cleanup();
+      reject(new Error("已停止生成"));
     };
 
     port.onMessage.addListener(onMsg);
@@ -425,6 +462,27 @@ function resetFollowUpUI() {
   $("followUpInput").value = "";
 }
 
+function restoreFollowUpUI(savedList) {
+  resetFollowUpUI();
+  if (!Array.isArray(savedList) || !savedList.length) return;
+  savedList.forEach((item) => {
+    if ((item?.role === "user" || item?.role === "assistant") && item?.content) {
+      followUpHistory.push({ role: item.role, content: item.content });
+      appendFollowUpBubble(item.role, item.content);
+    }
+  });
+}
+
+function persistFollowUps() {
+  if (!lastResponse?.cacheKey) return;
+  lastResponse.followUps = [...followUpHistory];
+  sendBg({
+    type: "SAVE_FOLLOW_UPS",
+    key: lastResponse.cacheKey,
+    followUps: followUpHistory
+  }).catch(() => {});
+}
+
 function appendFollowUpBubble(role, text) {
   const list = $("followUpList");
   list.hidden = false;
@@ -443,7 +501,9 @@ function renderResult(resp, resetChat = true) {
   const modeInfo = MODE_UI[resolvedMode];
   const r = resp.result;
 
-  if (resetChat) resetFollowUpUI();
+  if (resetChat) {
+    restoreFollowUpUI(resp.followUps);
+  }
 
   $("resultArea").hidden = false;
   $("tabCacheBanner").hidden = true;
@@ -595,8 +655,12 @@ async function executeAnalysis(ctx, forceRefresh = false) {
         forceRefresh
       },
       {
-        onProgress: (chars) => {
-          $("statusText").textContent = `正在生成结构化伴读…（已接收 ${chars} 字）`;
+        onProgress: (chars, reasoningChars) => {
+          if (!chars && reasoningChars > 0) {
+            $("statusText").textContent = `模型深度思考中…（已思考 ${reasoningChars} 字）`;
+          } else {
+            $("statusText").textContent = `正在生成结构化伴读…（已接收 ${chars} 字）`;
+          }
         }
       }
     );
@@ -608,6 +672,11 @@ async function executeAnalysis(ctx, forceRefresh = false) {
   } catch (err) {
     setBusy(false);
     const msg = localizeRuntimeError(err);
+    if (msg === "已停止生成") {
+      showToast("已停止生成");
+      if (!lastResponse) switchView("start");
+      return;
+    }
     const needKey = /API Key|密钥|401|402|403/i.test(msg);
     showMainError(msg, needKey);
   }
@@ -739,6 +808,11 @@ async function onSendFollowUp() {
         question
       },
       {
+        onReasoning: (rChars) => {
+          if (!streamed) {
+            aiBubble.textContent = `深度思考中…（${rChars} 字）`;
+          }
+        },
         onDelta: (delta) => {
           streamed += delta;
           aiBubble.textContent = streamed;
@@ -750,10 +824,16 @@ async function onSendFollowUp() {
     aiBubble.textContent = finalAnswer;
     followUpHistory.push({ role: "user", content: question });
     followUpHistory.push({ role: "assistant", content: finalAnswer });
+    persistFollowUps();
   } catch (err) {
     if (!streamed) aiBubble.remove();
-    errEl.textContent = localizeRuntimeError(err);
-    errEl.hidden = false;
+    const msg = localizeRuntimeError(err);
+    if (msg === "已停止生成") {
+      showToast("已停止追问");
+    } else {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = "发送";
@@ -855,18 +935,30 @@ function renderHistoryList(filterText = "") {
 
 async function openCacheItemByKey(key) {
   try {
-    const record = await sendBg({ type: "GET_CACHE_ITEM", key });
+    const [record, tab] = await Promise.all([
+      sendBg({ type: "GET_CACHE_ITEM", key }),
+      getActiveTab()
+    ]);
     selectedMode = record.requestedMode || record.mode || "general";
     appliedMode = selectedMode;
     appliedMethod = record.sourceType === "paste" ? "paste" : "page";
     selectedMethod = appliedMethod;
+
+    const samePage = Boolean(
+      tab?.id &&
+        tab?.url &&
+        record.url &&
+        !record.url.startsWith("manual://") &&
+        normalizeUrlForMatch(tab.url) === normalizeUrlForMatch(record.url)
+    );
+
     lastContext = {
-      tabId: null,
+      tabId: samePage ? tab.id : null,
       title: record.title,
       url: record.url,
       text: record.articleText || "",
       sourceLabel: record.sourceLabel,
-      sourceType: "paste",
+      sourceType: samePage ? (record.sourceType === "paste" ? "page" : record.sourceType || "page") : "paste",
       mode: selectedMode,
       method: appliedMethod
     };
@@ -896,7 +988,14 @@ async function openHistoryView() {
 async function checkMissingKeyHint() {
   try {
     const { settings } = await sendBg({ type: "GET_SETTINGS" });
-    $("missingKeyHint").hidden = Boolean(settings?.apiKey && settings.apiKey.trim());
+    let isLocal = false;
+    try {
+      const u = new URL((settings?.apiBase || "").trim());
+      isLocal = u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "[::1]";
+    } catch {
+      isLocal = false;
+    }
+    $("missingKeyHint").hidden = isLocal || Boolean(settings?.apiKey && settings.apiKey.trim());
   } catch {
     // 忽略
   }
@@ -1023,7 +1122,13 @@ $("followUpInput").addEventListener("keydown", (e) => {
     onSendFollowUp();
   }
 });
-$("clearFollowUpBtn").addEventListener("click", resetFollowUpUI);
+$("clearFollowUpBtn").addEventListener("click", () => {
+  resetFollowUpUI();
+  persistFollowUps();
+});
+$("cancelStreamBtn").addEventListener("click", () => {
+  activeCancelFn?.();
+});
 
 // 监听右键菜单选中文本 & 切标签页自动提示缓存
 chrome.runtime.onMessage.addListener((msg) => {

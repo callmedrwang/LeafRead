@@ -12,6 +12,7 @@ import {
   buildCacheKey,
   getCachedAnalysis,
   setCachedAnalysis,
+  updateCachedFollowUps,
   findLatestByUrl,
   listCachedAnalyses,
   deleteCachedAnalysis,
@@ -87,7 +88,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   chrome.runtime.sendMessage({ type: "PENDING_SELECTION_READY" }).catch(() => {});
 });
 
-async function handleAnalyze(message, onDelta) {
+async function handleAnalyze(message, onDelta, signal) {
   const settings = await getSettings();
   const rawText = String(message.text || "").trim();
   if (rawText.length < 20) {
@@ -130,6 +131,7 @@ async function handleAnalyze(message, onDelta) {
         model: cached.model || settings.model,
         usage: cached.usage || null,
         createdAt: cached.createdAt,
+        followUps: Array.isArray(cached.followUps) ? cached.followUps : [],
         result: cached.result
       };
     }
@@ -144,7 +146,8 @@ async function handleAnalyze(message, onDelta) {
     omittedChars: sampled.omittedChars,
     mode: modeCfg.id,
     settings,
-    onDelta
+    onDelta,
+    signal
   });
 
   const record = {
@@ -163,6 +166,7 @@ async function handleAnalyze(message, onDelta) {
     usedChars: sampled.text.length,
     model,
     usage,
+    followUps: [],
     result,
     createdAt: Date.now()
   };
@@ -179,7 +183,7 @@ async function handleAnalyze(message, onDelta) {
   };
 }
 
-async function handleFollowUp(message, onDelta) {
+async function handleFollowUp(message, onDelta, signal) {
   const question = String(message.question || "").trim();
   if (!question) {
     throw new Error("请先输入想追问的问题");
@@ -195,19 +199,27 @@ async function handleFollowUp(message, onDelta) {
     history: message.history || [],
     question,
     settings,
-    onDelta
+    onDelta,
+    signal
   });
 
   return { ok: true, ...res };
 }
 
-// 长连接 Port 用于流式传输进度与逐字回答
+// 长连接 Port 用于流式传输进度、逐字回答与主动取消请求
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "leaf_read_stream") return;
   let disconnected = false;
+  const controllers = new Map();
+
   port.onDisconnect.addListener(() => {
     disconnected = true;
+    for (const ctl of controllers.values()) {
+      ctl.abort();
+    }
+    controllers.clear();
   });
+
   const safePost = (payload) => {
     if (!disconnected) {
       try {
@@ -220,16 +232,49 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onMessage.addListener(async (msg) => {
     const reqId = msg?.reqId;
+    if (msg?.type === "CANCEL_STREAM") {
+      const ctl = controllers.get(reqId);
+      if (ctl) {
+        ctl.abort();
+        controllers.delete(reqId);
+      }
+      return;
+    }
+
+    const ctl = new AbortController();
+    if (reqId) controllers.set(reqId, ctl);
+
     try {
       if (msg?.type === "ANALYZE_STREAM") {
-        const res = await handleAnalyze(msg, (_delta, totalChars) => {
-          safePost({ type: "STREAM_PROGRESS", reqId, totalChars });
-        });
+        const res = await handleAnalyze(
+          msg,
+          (_delta, totalChars, meta) => {
+            safePost({
+              type: "STREAM_PROGRESS",
+              reqId,
+              totalChars,
+              reasoningChars: meta?.reasoningChars || 0
+            });
+          },
+          ctl.signal
+        );
         safePost({ type: "STREAM_DONE", reqId, payload: res });
       } else if (msg?.type === "FOLLOW_UP_STREAM") {
-        const res = await handleFollowUp(msg, (delta, totalChars) => {
-          safePost({ type: "STREAM_DELTA", reqId, delta, totalChars });
-        });
+        const res = await handleFollowUp(
+          msg,
+          (delta, totalChars, meta) => {
+            if (!delta && meta?.reasoningChars) {
+              safePost({
+                type: "STREAM_REASONING",
+                reqId,
+                reasoningChars: meta.reasoningChars
+              });
+              return;
+            }
+            safePost({ type: "STREAM_DELTA", reqId, delta, totalChars });
+          },
+          ctl.signal
+        );
         safePost({ type: "STREAM_DONE", reqId, payload: res });
       }
     } catch (err) {
@@ -238,6 +283,8 @@ chrome.runtime.onConnect.addListener((port) => {
         reqId,
         error: err?.message || "操作失败，请稍后重试"
       });
+    } finally {
+      if (reqId) controllers.delete(reqId);
     }
   });
 });
@@ -304,8 +351,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             model: record.model || "",
             usage: record.usage || null,
             createdAt: record.createdAt,
+            followUps: Array.isArray(record.followUps) ? record.followUps : [],
             result: record.result
           });
+          break;
+        }
+        case "SAVE_FOLLOW_UPS": {
+          const saved = await updateCachedFollowUps(message.key, message.followUps);
+          sendResponse({ ok: saved });
           break;
         }
         case "DELETE_CACHE_ITEM": {

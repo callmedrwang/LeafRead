@@ -17,13 +17,27 @@
       <h2>接口与模型</h2>
 
       <label class="field">
+        <span>服务商预设</span>
+        <select id="apiPreset">
+          <option value="custom">自定义兼容接口</option>
+          <option value="deepseek">DeepSeek（官方）</option>
+          <option value="openai">OpenAI</option>
+          <option value="qwen">通义千问（中国内地）</option>
+          <option value="local">Ollama（本机免密钥）</option>
+        </select>
+      </label>
+
+      <label class="field">
         <span>API 地址（OpenAI 兼容，仅限 HTTPS 或本机 HTTP）</span>
         <input id="apiBase" type="url" placeholder="https://api.deepseek.com" />
       </label>
 
       <label class="field">
-        <span>API Key</span>
-        <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
+        <span>API Key（本机接口可留空）</span>
+        <div class="key-row">
+          <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
+          <button id="toggleKeyBtn" class="btn btn-secondary" type="button">显示</button>
+        </div>
       </label>
 
       <div class="grid-2">
