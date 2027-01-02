@@ -821,3 +821,86 @@ export async function testApiConnection(settings) {
   }
   return { ok: true, model };
 }
+export const LEAF_SUITE_SCHEMA = "leaf-suite/v1";
+
+export function buildLeafSuiteExport(settings, { includeApiKey = false } = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  return {
+    schema: LEAF_SUITE_SCHEMA,
+    source: "leaf-read",
+    version: "1.3.1",
+    exportedAt: new Date().toISOString(),
+    api: {
+      baseUrl: s.apiBase,
+      apiKey: includeApiKey ? s.apiKey : "",
+      model: s.model,
+      temperature: s.temperature,
+      streamMode: s.streamMode !== false,
+      jsonMode: s.jsonMode !== false,
+      timeoutMs: s.timeoutMs
+    },
+    read: {
+      maxChars: s.maxChars,
+      cacheMaxEntries: s.cacheMaxEntries
+    }
+  };
+}
+
+export function parseLeafSuiteImport(rawInput) {
+  let obj;
+  try {
+    obj = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
+  } catch {
+    throw new Error("配置文件不是合法的 JSON 格式");
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    throw new Error("配置文件不是有效的 JSON 对象");
+  }
+
+  const patch = {};
+  if (obj.schema === LEAF_SUITE_SCHEMA || obj.api) {
+    const api = obj.api || {};
+    if (api.baseUrl) patch.apiBase = String(api.baseUrl).trim();
+    if (api.apiKey) patch.apiKey = String(api.apiKey).trim();
+    if (api.model) patch.model = String(api.model).trim();
+    if (Number.isFinite(Number(api.temperature))) {
+      patch.temperature = Math.max(0, Math.min(1.5, Number(api.temperature)));
+    }
+    if (typeof api.streamMode === "boolean") patch.streamMode = api.streamMode;
+    if (typeof api.jsonMode === "boolean") patch.jsonMode = api.jsonMode;
+    if (Number.isFinite(Number(api.timeoutMs))) patch.timeoutMs = Math.max(10000, Number(api.timeoutMs));
+
+    const readCfg = obj.read || {};
+    if (Number.isFinite(Number(readCfg.maxChars))) {
+      patch.maxChars = Math.max(2000, Math.min(80000, Number(readCfg.maxChars)));
+    }
+    if (Number.isFinite(Number(readCfg.cacheMaxEntries))) {
+      patch.cacheMaxEntries = Math.max(10, Math.min(1000, Number(readCfg.cacheMaxEntries)));
+    }
+  } else if (obj.apiBase || obj.apiKey || obj.url || obj.key || obj.baseUrl) {
+    const base = obj.apiBase || obj.baseUrl || obj.url;
+    if (base) patch.apiBase = String(base).trim();
+    const key = obj.apiKey || obj.key;
+    if (key) patch.apiKey = String(key).trim();
+    if (obj.model) patch.model = String(obj.model).trim();
+    if (Number.isFinite(Number(obj.temperature))) {
+      patch.temperature = Math.max(0, Math.min(1.5, Number(obj.temperature)));
+    }
+    if (typeof obj.streamMode === "boolean") patch.streamMode = obj.streamMode;
+    else if (typeof obj.stream === "boolean") patch.streamMode = obj.stream;
+    if (typeof obj.jsonMode === "boolean") patch.jsonMode = obj.jsonMode;
+    if (Number.isFinite(Number(obj.maxChars))) {
+      patch.maxChars = Math.max(2000, Math.min(80000, Number(obj.maxChars)));
+    }
+    if (Number.isFinite(Number(obj.cacheMaxEntries))) {
+      patch.cacheMaxEntries = Math.max(10, Math.min(1000, Number(obj.cacheMaxEntries)));
+    }
+  } else {
+    throw new Error("未在 JSON 中识别到可导入的 Leaf 系列接口配置字段");
+  }
+
+  if (patch.apiBase) {
+    patch.apiBase = validateApiBase(patch.apiBase);
+  }
+  return patch;
+}

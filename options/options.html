@@ -90,6 +90,23 @@
       </div>
     </section>
 
+    <section class="card">
+      <h2>Leaf 三件套配置互通（页译 · 页读 · 页题）</h2>
+      <p style="margin:0;font-size:12.5px;color:var(--text-sub);">
+        采用统一 <code>leaf-suite/v1</code> JSON 格式，一次配置可在页译、页读、页题之间互相导入复用，也可用于更新或重装扩展后快速恢复。
+      </p>
+      <label class="checkbox-row">
+        <input id="exportIncludeKey" type="checkbox" />
+        <span>导出时包含 API Key（仅限个人本机备份，请勿分享含密钥的文件）</span>
+      </label>
+      <div class="row-actions">
+        <button id="exportSuiteBtn" class="btn btn-secondary" type="button">导出三件套配置 JSON</button>
+        <button id="importSuiteBtn" class="btn btn-secondary" type="button">导入配置 JSON</button>
+        <input id="importSuiteFile" type="file" accept=".json,application/json" hidden />
+        <span id="suiteMsg" class="msg"></span>
+      </div>
+    </section>
+
     <section class="card note-card">
       <h2>隐私说明</h2>
       <p>

@@ -32,6 +32,10 @@
 - **本机免密钥模型 & 姊妹扩展无感协同**：支持本机 `localhost / 127.0.0.1` 免密钥直连 Ollama / LM Studio；与「页译 · Leaf Translate」同时开启双语对照时，自动过滤已注入的译文节点，不重复消耗 Token。
 - **全中文细致报错**：覆盖 HTTP 400～504、密钥无效、余额不足、网络断连、超时、证书异常、浏览器内部页与 PDF 预览页等场景，直接给出排查建议。
 
+## 1.3.1 更新内容
+
+- **Leaf 三件套配置互通（`leaf-suite/v1`）**：设置页新增统一 JSON 配置导出/导入（默认不含密钥，可勾选包含 API Key 用于本机备份），可与姐妹项目 **[页译 · Leaf Translate](https://github.com/callmedrwang/leaf-translate)**、**[页题 · Leaf Quiz](https://github.com/callmedrwang/leaf-quiz)** 一键互相导入复用；更换服务商域名且导入文件未含密钥时自动清空旧密钥以防错发
+
 ## 1.3.0 更新内容
 
 - **流式空闲超时看门狗与手动「停止」**：修复流式连接建立后中途断流会导致侧栏无限挂起的问题，新增分块重置的空闲看门狗定时器，并在状态栏支持随时点击 **停止**（或关闭侧栏自动中断请求）
@@ -108,6 +112,7 @@ node tests/run-tests.js
 ## 相关项目
 
 - **[页译 · Leaf Translate](https://github.com/callmedrwang/leaf-translate)**：同系列轻量原生 MV3 双语网页/阅读侧栏/截图翻译插件。
+- **[页题 · Leaf Quiz](https://github.com/callmedrwang/leaf-quiz)**：同系列轻量原生 MV3 网页刷题辅导与网课伴学扩展。
 
 ## License
 
