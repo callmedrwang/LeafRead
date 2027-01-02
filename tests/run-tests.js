@@ -77,6 +77,36 @@ function makeSSEStream(chunks) {
     assert.equal(apiCtx.isReasoningModel('deepseek-chat'), false);
   });
 
+  await test('Leaf Suite v1 config export and cross-extension import work cleanly', async () => {
+    const exportedNoKey = apiCtx.buildLeafSuiteExport(
+      { apiBase: 'https://api.deepseek.com', apiKey: 'sk-secret', model: 'deepseek-chat', maxChars: 30000, cacheMaxEntries: 200 },
+      { includeApiKey: false }
+    );
+    assert.equal(exportedNoKey.schema, 'leaf-suite/v1');
+    assert.equal(exportedNoKey.api.apiKey, '');
+    assert.equal(exportedNoKey.read.maxChars, 30000);
+
+    const exportedWithKey = apiCtx.buildLeafSuiteExport({ apiBase: 'https://api.openai.com/v1', apiKey: 'sk-keep', model: 'gpt-4o-mini' }, { includeApiKey: true });
+    assert.equal(exportedWithKey.api.apiKey, 'sk-keep');
+
+    const fromQuiz = apiCtx.parseLeafSuiteImport(JSON.stringify({
+      schema: 'leaf-suite/v1',
+      source: 'leaf-quiz',
+      api: { baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-q1', model: 'deepseek-reasoner', temperature: 0.2, streamMode: false, jsonMode: false }
+    }));
+    assert.equal(fromQuiz.apiBase, 'https://api.deepseek.com/v1');
+    assert.equal(fromQuiz.apiKey, 'sk-q1');
+    assert.equal(fromQuiz.model, 'deepseek-reasoner');
+    assert.equal(fromQuiz.streamMode, false);
+    assert.equal(fromQuiz.jsonMode, false);
+
+    const fromTranslateRaw = apiCtx.parseLeafSuiteImport({ url: 'https://api.openai.com/v1', key: 'sk-t1', model: 'gpt-4o-mini', stream: true });
+    assert.equal(fromTranslateRaw.apiBase, 'https://api.openai.com/v1');
+    assert.equal(fromTranslateRaw.apiKey, 'sk-t1');
+
+    assert.throws(() => apiCtx.parseLeafSuiteImport({ schema: 'leaf-suite/v1', api: { baseUrl: 'http://example.com/v1' } }));
+  });
+
   await test('sampleLongText strips trailing bibliography before truncating', async () => {
     const body = 'A'.repeat(4800) + '\nConclusion: our method reduces latency by 42%.';
     const refs = '\nReferences\n[1] Smith et al. (2024) https://arxiv.org/abs/2401.00001\n[2] Doe et al. (2023) doi.org/10.1/x\n' + 'B'.repeat(2000);

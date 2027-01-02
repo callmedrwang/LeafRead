@@ -126,4 +126,51 @@ $("clearCacheBtn").addEventListener("click", async () => {
   }
 });
 
+function showSuiteMsg(text, kind = "") {
+  const el = $("suiteMsg");
+  el.textContent = text;
+  el.className = `msg ${kind}`.trim();
+}
+
+$("exportSuiteBtn").addEventListener("click", async () => {
+  try {
+    const includeApiKey = $("exportIncludeKey").checked;
+    const { payload } = await sendBg({ type: "EXPORT_SUITE_CONFIG", includeApiKey });
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "leaf-suite-config.json";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    showSuiteMsg(includeApiKey ? "已导出含密钥的 leaf-suite/v1 配置，请妥善保管" : "已导出 leaf-suite/v1 配置（不含密钥）", "ok");
+  } catch (err) {
+    showSuiteMsg(`导出失败：${err.message}`, "err");
+  }
+});
+
+$("importSuiteBtn").addEventListener("click", () => $("importSuiteFile").click());
+
+$("importSuiteFile").addEventListener("change", async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (!file) return;
+  try {
+    const raw = await file.text();
+    const { settings } = await sendBg({ type: "IMPORT_SUITE_CONFIG", raw });
+    $("apiBase").value = settings.apiBase || "https://api.deepseek.com";
+    $("apiKey").value = settings.apiKey || "";
+    $("model").value = settings.model || "deepseek-chat";
+    $("temperature").value = settings.temperature ?? 0.4;
+    $("streamMode").checked = settings.streamMode !== false;
+    $("jsonMode").checked = settings.jsonMode !== false;
+    $("maxChars").value = settings.maxChars || 24000;
+    $("cacheMaxEntries").value = settings.cacheMaxEntries || 120;
+    syncPresetSelect();
+    showSuiteMsg(settings.apiKey ? "已导入并保存配置" : "已导入配置（未含密钥，如更换服务商请补充 API Key）", "ok");
+  } catch (err) {
+    showSuiteMsg(`导入失败：${err.message}`, "err");
+  }
+});
+
 loadAll();

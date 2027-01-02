@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "页读 · Leaf Read",
   "short_name": "页读",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "克制、去套话的长文结构化伴读侧栏。支持 AI 自动选方向、流式输出、追问本文、已读历史与原文锚点跳转。",
   "permissions": [
     "sidePanel",

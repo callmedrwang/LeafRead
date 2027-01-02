@@ -6,7 +6,9 @@ import {
   callFollowUpApi,
   testApiConnection,
   getModeConfig,
-  sampleLongText
+  sampleLongText,
+  buildLeafSuiteExport,
+  parseLeafSuiteImport
 } from "./api.js";
 import {
   buildCacheKey,
@@ -304,6 +306,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         case "SAVE_SETTINGS": {
           const settings = await saveSettings(message.settings);
+          sendResponse({ ok: true, settings });
+          break;
+        }
+        case "EXPORT_SUITE_CONFIG": {
+          const settings = await getSettings();
+          const payload = buildLeafSuiteExport(settings, { includeApiKey: Boolean(message.includeApiKey) });
+          sendResponse({ ok: true, payload });
+          break;
+        }
+        case "IMPORT_SUITE_CONFIG": {
+          const current = await getSettings();
+          const patch = parseLeafSuiteImport(message.raw);
+          const prevOrigin = (() => {
+            try { return new URL(current.apiBase).origin; } catch { return ""; }
+          })();
+          const nextOrigin = (() => {
+            try { return new URL(patch.apiBase || current.apiBase).origin; } catch { return ""; }
+          })();
+          if (!patch.apiKey && prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
+            patch.apiKey = "";
+          }
+          const settings = await saveSettings(patch);
           sendResponse({ ok: true, settings });
           break;
         }
